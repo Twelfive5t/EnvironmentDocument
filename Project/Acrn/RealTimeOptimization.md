@@ -90,7 +90,7 @@ linux /boot/vmlinuz root=PARTUUID=... rootwait \
 console=ttyFIQ0,1500000 \
     isolcpus=4-7 rcu_nocbs=4-7 nohz_full=4-7 irqaffinity=0 \
     cpuidle.off=1 idle=poll \
-    nohz_full rcupdate.rcu_cpu_stall_suppress=1 rcu_nocb_poll \
+    rcupdate.rcu_cpu_stall_suppress=1 rcu_nocb_poll \
     audit=0 nosoftlockup \
     cpufreq.default_governor=performance
 ```
@@ -101,14 +101,16 @@ console=ttyFIQ0,1500000 \
 
 | 参数 | 说明 |
 | :--- | :--- |
-| `isolcpus=<cpus>` | 将指定 CPU 从通用调度器中移除，仅留给实时任务通过 `taskset` / `pthread_setaffinity` 显式绑定。x86 取隔离核（如 1-2），ARM 取 A76 大核（如 4-7） |
+| `isolcpus=<cpus>` | 将指定 CPU 从通用调度器中移除，仅留给实时任务通过 `taskset` / `pthread_setaffinity` 显式绑定。x86 取隔离核（如 1-2），ARM 取 A76 大核（如 4-7）。可加 `managed_irq` 前缀 `isolcpus=managed_irq,<cpus>`，把托管中断（内核自管 affinity 的多队列网卡/NVMe）一并挡在隔离核外 |
 | `rcu_nocbs=<cpus>` | 将隔离核的 RCU 回调卸载到未隔离核，避免 RCU 打断实时任务 |
-| `nohz_full=<cpus>` | 隔离核进入 tickless 模式，无任务运行时停止本地时钟中断 |
-| `irqaffinity=0` | 所有未指定亲和的中断默认路由到 CPU 0，远离隔离核 |
+| `nohz_full=<cpus>` | 隔离核进入 tickless 模式，无任务运行时停止本地时钟中断。⚠️ **非无条件有益**，见下方实测结论 |
+| `irqaffinity=<cpus>` | 未指定亲和的中断默认路由到指定核、远离隔离核。可给单核 `0`，也可给范围（如 `0-5`），把 I/O 分摊到非隔离核而非单点 CPU0 |
 | `audit=0` | 关闭审计子系统，减少后台开销 |
 | `nosoftlockup` | 关闭软锁死检测，避免隔离核上长时间运行的实时任务被误报 |
 | `rcupdate.rcu_cpu_stall_suppress=1` | 抑制 RCU stall 警告，隔离核上 RCU 不动作不应触发告警 |
 | `rcu_nocb_poll` | RCU offload 线程使用轮询而非等待唤醒，减少唤醒延迟 |
+
+> **[ARM RK3588 实测结论（2026-11）]** ① `nohz_full` 在「`irqaffinity` 已甩走中断 + PREEMPT_RT 下 tick 低优先级化」时是**负优化**：隔离核空载 Max 10–15us，去掉 nohz_full 后 3–4us（每周期重编程定时器 + RCU dyntick 进出的固定开销 > 省下的 tick）。是否启用须以 Max 实测对比决定。② `kthread_cpus=`（限制未绑定内核线程不上隔离核）**5.10 无此参数**（6.1+ 才有），写入被静默忽略；其底层 `HK_FLAG_KTHREAD` 只挂 `nohz_full=` 触发。③ 隔离核上 per-CPU 的 `kworker/N`/`migration/N` 等内核线程不可避免，但均为 SCHED_NORMAL，抢不到 prio-99 实时线程，无需纠结。
 
 #### B. [x86] 专用参数
 
@@ -664,22 +666,31 @@ sudo pqos -a 'llc:0=0,2;llc:1=1,3'
 ### cyclictest 延迟测量
 
 ```bash
-sudo cyclictest -m -c 0 -n -p 80 -t 1 -a 3 -i 1000 -d 0 -l 10000000 -h 400 > latency.txt
+# 通用：全核 8 线程，thread #N 绑 CPU #N（A55 0-3 + A76 4-7）
+sudo taskset -c 0-7 cyclictest -m -c 0 -p 99 -t 8 -a -i 1000 -d 0 -D 24h -q -h 400 > latency.txt
+
+# 只测隔离核（RK3588 隔离 6-7）：2 线程绑 6/7
+sudo taskset -c 6-7 cyclictest -m -c 0 -p 99 -t 2 -a 6-7 -i 1000 -d 0 -D 24h -q -h 400 > latency.txt
 ```
 
 | 参数 | 含义 |
 | :--- | :--- |
 | `-m` | 锁定内存（`mlockall`），防止测试过程中缺页换页引入额外延迟 |
-| `-c 0` | 使用默认时钟，即 `CLOCK_MONOTONIC`（单调时钟，不受系统时间跳变影响） |
-| `-n` | 使用 `clock_nanosleep` 而非简单 `sleep`/`usleep`，获得更高精度定时 |
-| `-p 80` | 设置测试线程调度策略为 `SCHED_FIFO`、优先级 80 |
-| `-t 1` | 启动 1 个测试线程 |
-| `-a 3` | 将测试线程绑定到 CPU 3（隔离核；ARM 改为对应 A76 核，如 4） |
+| `-c 0` | 时钟源 `CLOCK_MONOTONIC`（默认；抗 NTP 干扰可改 `-c 2` = `CLOCK_MONOTONIC_RAW`） |
+| `-p 99` | `SCHED_FIFO`、优先级 99（隔离核上独占；实际应用线程多取 1–49，见 7.3） |
+| `-t 8` | 启动 8 个线程（与 `-a` 配合逐核绑定）；只测隔离核用 `-t 2` |
+| `-a` / `-a 6-7` | 绑核：无参 `-a` = thread #N → CPU #N；`-a 6-7` = 各线程依次绑 6、7 |
 | `-i 1000` | 基准睡眠间隔 1000us（即 1ms） |
-| `-d 0` | 每次循环间隔增量 0，即间隔保持固定为 1000us，便于稳定测量 |
-| `-l 10000000` | 执行 1000 万次循环后结束（与 `-D` 二选一） |
-| `-D 12h` | 改为按持续时间运行（12 小时），适合长时间稳定性观测，README 实测命令即用此参数 |
-| `-h 400` | 输出 400 桶的延迟直方图，用于统计延迟分布 |
+| `-d 0` | 每次循环间隔增量 0，间隔固定为 1000us |
+| `-D 24h` | 按持续时间运行（24 小时）做长时间稳定性观测；与 `-l <次数>` 二选一 |
+| `-q` | 静默，仅结束时输出汇总 + 直方图（重定向到文件必备，否则进度行转义码刷屏） |
+| `-h 400` | 输出 400 桶延迟直方图 |
+
+> **版本注意**：rt-tests 2.x 起 `clock_nanosleep` 已是默认定时机制，`-n/--nanosleep` 选项被移除（旧命令里的 `-n` 会报 `invalid option -- 'n'`）。如需切换定时机制，用 `-x`（POSIX timers）或 `-s`（sys_nanosleep/sys_setitimer）。
+
+> **绑核注意（踩坑结论）**：`cyclictest -t N` **不带 `-a` 不绑核**，`T:N` 只是线程编号 ≠ CPU 编号；且 `isolcpus` 隔离核被移出默认 cpuset，`cyclictest -a <隔离核>` 会报 `FATAL: No allowable cpus to run on`。所以测隔离核必须用 `taskset -c <核>` 先放开进程 CPU 掩码再配 `-a`；单核测试可简化为 `taskset -c 6 cyclictest -t 1`（不带 `-a`）。
+
+> **[ARM RK3588 实测] nohz_full 并非无条件有益**：在 `irqaffinity` 已甩走设备中断、PREEMPT_RT 下 tick 低优先级化时，`nohz_full` 反而因每周期「重编程定时器 + RCU dyntick 进出」抬高空载 avg/max（实测隔离核 Max 10–15us → 去掉后 3–4us）。是否启用须以 Max 实测对比决定。
 
 > 解读：关注输出的 `Max` 与直方图尾部。直方图集中在低延迟桶且无长尾，说明配置生效；若出现数十微秒以上的尖刺，回头排查 SMI、中断、C-State、调度抢占。
 
